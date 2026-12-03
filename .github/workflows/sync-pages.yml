@@ -1,0 +1,63 @@
+name: 同步扩展中心 Pages
+
+on:
+  push:
+    branches: [main]
+    paths: [catalog.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 所有生产上传串行；排队中的旧事件也读取最新 main，避免旧目录覆盖新目录。
+concurrency:
+  group: extension-center-pages-production
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cloudflare-pages
+    env:
+      PAGES_ORIGIN: https://muster-extension-center.pages.dev
+    steps:
+      - name: 读取受信任的最新 main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+      - name: 安装 Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: 校验构建脚本
+        run: node --test test/mirror.test.mjs
+      - name: 构建并校验静态站点
+        run: |
+          node scripts/build-extension-center-mirror.mjs --catalog catalog.json --output site --origin "$PAGES_ORIGIN"
+          node scripts/verify-extension-center-mirror.mjs "$PAGES_ORIGIN" site/catalog.json site
+      - name: 安装固定版本发布工具
+        run: npm install --prefix "$RUNNER_TEMP/pages-cli" --ignore-scripts --no-audit --no-fund wrangler@4.170.0
+      - name: 上传前核对 main 未发生变化
+        id: current
+        shell: bash
+        run: |
+          latest=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$latest" = "$(git rev-parse HEAD)" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main 已更新，本次跳过；新事件会同步最新目录。"
+          fi
+      - name: 上传 Cloudflare Pages 生产环境
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID"
+          "$RUNNER_TEMP/pages-cli/node_modules/.bin/wrangler" pages deploy site --project-name muster-extension-center --branch main --commit-hash "$(git rev-parse HEAD)"
+      - name: 核验线上目录及每个包的摘要
+        if: steps.current.outputs.deploy == 'true'
+        run: node scripts/verify-extension-center-mirror.mjs "$PAGES_ORIGIN" site/catalog.json
